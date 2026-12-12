@@ -4,6 +4,10 @@ manifest:
       url-base: https://github.com/zephyrproject-rtos
     - name: zmkfirmware
       url-base: https://github.com/zmkfirmware
+    - name: cormoran
+      url-base: https://github.com/cormoran
+    - name: gilldish
+      url-base: https://github.com/gilldish
   projects:
     - name: zephyr
       url: https://github.com/sekigon-gonnoc/zephyr
@@ -76,8 +80,9 @@ manifest:
       path: modules/lib/gui/lvgl
       remote: zmkfirmware
     - name: zmk-studio-messages
-      url: https://github.com/sekigon-gonnoc/zmk-studio-messages
-      revision: nemu-link
+      # custom-studio-protocol (cormoran) + nemu-link (sekigon) 統合版。
+      remote: gilldish
+      revision: 1eba5c4e6a44370ba3757633d66bad0d9b6e9b7a
       path: modules/msgs/zmk-studio-messages
   group-filter: [+optional]
   self:

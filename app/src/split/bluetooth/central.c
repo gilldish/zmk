@@ -7,6 +7,7 @@
 #include <zmk/nemu_link/control.h>
 #include <zephyr/types.h>
 #include <zephyr/init.h>
+#include <zephyr/kernel.h>
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -35,6 +36,8 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/hid_indicators_types.h>
 #include <zmk/physical_layouts.h>
 
+#include "relay_event.h"
+
 static int start_scanning(void);
 
 #define POSITION_STATE_DATA_LEN 16
@@ -50,11 +53,18 @@ struct peripheral_slot {
     struct bt_conn *conn;
     struct bt_gatt_discover_params discover_params;
     struct bt_gatt_subscribe_params subscribe_params;
-    struct bt_gatt_subscribe_params sensor_subscribe_params;
     struct bt_gatt_discover_params sub_discover_params;
+    struct bt_gatt_subscribe_params sensor_subscribe_params;
+    struct bt_gatt_discover_params sensor_sub_discover_params;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+    struct bt_gatt_subscribe_params relay_event_subscribe_params;
+    struct bt_gatt_discover_params relay_event_sub_discover_params;
+    struct zmk_split_relay_event_chunk_reassembly_state relay_event_chunk_reassembly_state;
+#endif
     uint16_t run_behavior_handle;
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct bt_gatt_subscribe_params batt_lvl_subscribe_params;
+    struct bt_gatt_discover_params batt_lvl_sub_discover_params;
     struct bt_gatt_read_params batt_lvl_read_params;
 #endif /* IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING) */
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -217,6 +227,12 @@ int release_peripheral_slot(int index) {
     slot->subscribe_params.value_handle = 0;
     slot->run_behavior_handle = 0;
     slot->selected_physical_layout_handle = 0;
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+    memset(&slot->relay_event_subscribe_params, 0, sizeof(slot->relay_event_subscribe_params));
+    memset(&slot->relay_event_sub_discover_params, 0,
+           sizeof(slot->relay_event_sub_discover_params));
+    zmk_split_relay_event_chunk_reassembly_reset(&slot->relay_event_chunk_reassembly_state);
+#endif
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     slot->update_hid_indicators = 0;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
@@ -301,6 +317,208 @@ static uint8_t split_central_sensor_notify_func(struct bt_conn *conn,
     return BT_GATT_ITER_CONTINUE;
 }
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+
+static void update_peripherals_relay_event_work_handler(struct k_work *_work);
+static uint8_t relay_event_tx_sequence;
+#define RELAY_EVENT_FRAME_MAX_SIZE                                                                 \
+    (sizeof(struct relay_event_header) + CONFIG_ZMK_SPLIT_RELAY_EVENT_TYPE_NAME_LEN +              \
+     CONFIG_ZMK_SPLIT_RELAY_EVENT_DATA_LEN)
+static uint8_t relay_event_frame[RELAY_EVENT_FRAME_MAX_SIZE];
+static K_MUTEX_DEFINE(relay_event_frame_lock);
+
+struct relay_event_wrapper {
+    uint8_t source;
+    struct zmk_split_relay_event_payload payload;
+};
+
+K_MSGQ_DEFINE(relay_event_msgq, sizeof(struct relay_event_wrapper),
+              CONFIG_ZMK_SPLIT_BLE_CENTRAL_POSITION_QUEUE_SIZE, 4);
+K_WORK_DEFINE(update_peripherals_relay_event_work, update_peripherals_relay_event_work_handler);
+
+static int split_central_bt_queue_relay_event(uint8_t source,
+                                              const struct zmk_split_relay_event_payload *payload) {
+    struct relay_event_wrapper wrapper = {.source = source, .payload = *payload};
+    int err = k_msgq_put(&relay_event_msgq, &wrapper, K_NO_WAIT);
+    if (err) {
+        LOG_ERR("Failed to queue relay event to send (%d)", err);
+        return err;
+    }
+    k_work_submit(&update_peripherals_relay_event_work);
+    return 0;
+}
+
+static int
+split_central_write_relay_event_chunks(struct peripheral_slot *slot,
+                                       const struct zmk_split_relay_event_payload *payload) {
+    uint16_t total_size;
+    int err = zmk_split_relay_event_payload_total_size(payload, &total_size);
+    if (err < 0) {
+        LOG_WRN("Invalid relay event payload (err %d)", err);
+        return err;
+    }
+
+    uint16_t mtu = bt_gatt_get_mtu(slot->conn);
+    if (mtu <= ZMK_SPLIT_RELAY_EVENT_ATT_VALUE_OVERHEAD + sizeof(struct relay_event_header)) {
+        LOG_WRN("ATT MTU %u too small for relay event chunk header", mtu);
+        return -EMSGSIZE;
+    }
+
+    uint16_t max_frame_len = mtu - ZMK_SPLIT_RELAY_EVENT_ATT_VALUE_OVERHEAD;
+    uint16_t max_chunk_data_len = max_frame_len - sizeof(struct relay_event_header);
+    max_chunk_data_len = MIN(max_chunk_data_len, UINT8_MAX);
+
+    uint16_t sent_size = 0;
+
+    LOG_DBG("Prepared relay event of total size %u bytes (name %u, data %u)", total_size,
+            payload->header.event_type_size, payload->header.event_data_size);
+
+    k_mutex_lock(&relay_event_frame_lock, K_FOREVER);
+
+    while (sent_size < total_size) {
+        uint16_t chunk_data_len = MIN(max_chunk_data_len, total_size - sent_size);
+        bool is_end = (sent_size + chunk_data_len) == total_size;
+        struct relay_event_header *header = (struct relay_event_header *)relay_event_frame;
+
+        *header = (struct relay_event_header){
+            .sequence = relay_event_tx_sequence & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_MASK,
+            .event_type_size = payload->header.event_type_size,
+            .event_data_size = chunk_data_len,
+        };
+        if (is_end) {
+            header->sequence |= ZMK_SPLIT_RELAY_EVENT_SEQUENCE_END;
+        }
+        relay_event_tx_sequence =
+            (relay_event_tx_sequence + 1) & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_MASK;
+
+        zmk_split_relay_event_copy_payload_data(
+            payload, sent_size, relay_event_frame + sizeof(struct relay_event_header),
+            chunk_data_len);
+
+        uint16_t frame_len = sizeof(struct relay_event_header) + chunk_data_len;
+        err = bt_gatt_write_without_response(slot->conn,
+                                             slot->relay_event_subscribe_params.value_handle,
+                                             relay_event_frame, frame_len, true);
+        if (err < 0) {
+            LOG_ERR("Failed to write relay event chunk to peripheral: seq=%u end=%d err=%d",
+                    header->sequence & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_MASK, is_end, err);
+            k_mutex_unlock(&relay_event_frame_lock);
+            return err;
+        }
+
+        sent_size += chunk_data_len;
+    }
+
+    k_mutex_unlock(&relay_event_frame_lock);
+    return 0;
+}
+
+static void update_peripherals_relay_event_work_handler(struct k_work *_work) {
+    struct relay_event_wrapper wrapper;
+    if (k_msgq_get(&relay_event_msgq, &wrapper, K_NO_WAIT) != 0) {
+        return;
+    }
+
+    if (wrapper.source < ZMK_SPLIT_BLE_PERIPHERAL_COUNT) {
+        struct peripheral_slot *slot = &peripherals[wrapper.source];
+        if (slot->state != PERIPHERAL_SLOT_STATE_CONNECTED) {
+            LOG_WRN("Peripheral %u not connected, dropping relay event", wrapper.source);
+        } else if (slot->relay_event_subscribe_params.value_handle == 0) {
+            // It appears that sometimes the peripheral is considered connected
+            // before the GATT characteristics have been discovered. If this is
+            // the case, the relay event value handle will not yet be set.
+            LOG_WRN("Peripheral relay event subscribe params not set, cannot send relay event");
+        } else if (bt_conn_get_security(slot->conn) < BT_SECURITY_L2) {
+            LOG_WRN("Peripheral link not encrypted, cannot send relay event");
+        } else {
+            split_central_write_relay_event_chunks(slot, &wrapper.payload);
+        }
+    }
+
+    if (k_msgq_num_used_get(&relay_event_msgq) > 0) {
+        k_work_submit(&update_peripherals_relay_event_work);
+    }
+}
+
+static uint8_t split_central_relay_event_notify_func(struct bt_conn *conn,
+                                                     struct bt_gatt_subscribe_params *params,
+                                                     const void *data, uint16_t length) {
+    if (!data) {
+        int source = peripheral_slot_index_for_conn(conn);
+        struct peripheral_slot *slot = source >= 0 ? &peripherals[source] : NULL;
+        LOG_DBG("[RELAY EVENT UNSUBSCRIBED] conn=%p source=%d value_handle=0x%04x "
+                "ccc_handle=0x%04x received_size=%u next_seq=%u",
+                (void *)conn, source, params->value_handle, params->ccc_handle,
+                slot ? slot->relay_event_chunk_reassembly_state.received_size : 0,
+                slot ? slot->relay_event_chunk_reassembly_state.next_sequence : 0);
+        params->value_handle = 0U;
+        return BT_GATT_ITER_STOP;
+    }
+
+    LOG_DBG("[RELAY EVENT NOTIFICATION] data %p length %u", data, length);
+
+    if (length <= sizeof(struct relay_event_header)) {
+        LOG_WRN("Relay event chunk too small (%u)", length);
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    int source = peripheral_slot_index_for_conn(conn);
+    if (source < 0) {
+        LOG_WRN("Relay event from unknown peripheral");
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    struct peripheral_slot *slot = &peripherals[source];
+    struct relay_event_header header;
+    memcpy(&header, data, sizeof(header));
+    const uint8_t *chunk_data = (const uint8_t *)data + sizeof(struct relay_event_header);
+    uint16_t chunk_data_len = length - sizeof(struct relay_event_header);
+    bool is_end = (header.sequence & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_END) != 0;
+
+    LOG_DBG("Received relay event chunk from peripheral %d: seq=%u end=%d chunk_len=%u "
+            "frame_len=%u type_len=%u state_received=%u next_seq=%u",
+            source, header.sequence & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_MASK, is_end, chunk_data_len,
+            length, header.event_type_size, slot->relay_event_chunk_reassembly_state.received_size,
+            slot->relay_event_chunk_reassembly_state.next_sequence);
+
+    int result = zmk_split_relay_event_chunk_reassembly_accept(
+        &slot->relay_event_chunk_reassembly_state, &header, chunk_data, chunk_data_len);
+    if (result < 0) {
+        LOG_WRN("Malformed relay event chunk from peripheral %d: seq=%u end=%d chunk_len=%u "
+                "frame_len=%u type_len=%u err=%d",
+                source, header.sequence & ZMK_SPLIT_RELAY_EVENT_SEQUENCE_MASK, is_end,
+                chunk_data_len, length, header.event_type_size, result);
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    if (result == 0) {
+        return BT_GATT_ITER_CONTINUE;
+    }
+
+    struct zmk_split_relay_event_payload *payload =
+        &slot->relay_event_chunk_reassembly_state.payload;
+    struct peripheral_event_wrapper event_wrapper = {
+        .source = source,
+        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_RELAY_EVENT,
+                  .data = {.relay_event = {.header = payload->header}}}};
+
+    memcpy(event_wrapper.event.data.relay_event.event_type, payload->event_type,
+           payload->header.event_type_size + 1);
+    memcpy(event_wrapper.event.data.relay_event.event_data, payload->event_data,
+           payload->header.event_data_size);
+    LOG_DBG("Received relay event: type='%s', data_len=%d (wire: %d bytes)",
+            event_wrapper.event.data.relay_event.event_type,
+            event_wrapper.event.data.relay_event.header.event_data_size,
+            payload->header.event_type_size + payload->header.event_data_size);
+
+    k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
+    k_work_submit(&peripheral_event_work);
+
+    return BT_GATT_ITER_CONTINUE;
+}
+
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
 
@@ -576,13 +794,28 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
             slot->discover_params.start_handle = attr->handle + 2;
             slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
 
-            slot->sensor_subscribe_params.disc_params = &slot->sub_discover_params;
+            slot->sensor_subscribe_params.disc_params = &slot->sensor_sub_discover_params;
             slot->sensor_subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->sensor_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->sensor_subscribe_params.notify = split_central_sensor_notify_func;
             slot->sensor_subscribe_params.value = BT_GATT_CCC_NOTIFY;
             split_central_subscribe(conn, &slot->sensor_subscribe_params);
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+        } else if (bt_uuid_cmp(chrc_uuid, BT_UUID_DECLARE_128(ZMK_SPLIT_BT_RELAY_EVENT_UUID)) ==
+                   0) {
+            LOG_DBG("Found relay event characteristic");
+            slot->discover_params.uuid = NULL;
+            slot->discover_params.start_handle = attr->handle + 2;
+            slot->discover_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+
+            slot->relay_event_subscribe_params.disc_params = &slot->relay_event_sub_discover_params;
+            slot->relay_event_subscribe_params.end_handle = slot->discover_params.end_handle;
+            slot->relay_event_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
+            slot->relay_event_subscribe_params.notify = split_central_relay_event_notify_func;
+            slot->relay_event_subscribe_params.value = BT_GATT_CCC_NOTIFY;
+            split_central_subscribe(conn, &slot->relay_event_subscribe_params);
+#endif
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
         } else if (bt_uuid_cmp(chrc_uuid, BT_UUID_DECLARE_128(ZMK_SPLIT_BT_INPUT_EVENT_UUID)) ==
                    0) {
@@ -625,7 +858,7 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
         } else if (!bt_uuid_cmp(((struct bt_gatt_chrc *)attr->user_data)->uuid,
                                 BT_UUID_BAS_BATTERY_LEVEL)) {
             LOG_DBG("Found battery level characteristics");
-            slot->batt_lvl_subscribe_params.disc_params = &slot->sub_discover_params;
+            slot->batt_lvl_subscribe_params.disc_params = &slot->batt_lvl_sub_discover_params;
             slot->batt_lvl_subscribe_params.end_handle = slot->discover_params.end_handle;
             slot->batt_lvl_subscribe_params.value_handle = bt_gatt_attr_value_handle(attr);
             slot->batt_lvl_subscribe_params.notify = split_central_battery_level_notify_func;
@@ -692,6 +925,10 @@ static uint8_t split_central_chrc_discovery_func(struct bt_conn *conn,
 #if ZMK_KEYMAP_HAS_SENSORS
     subscribed = subscribed && slot->sensor_subscribe_params.value_handle;
 #endif /* ZMK_KEYMAP_HAS_SENSORS */
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+    subscribed = subscribed && slot->relay_event_subscribe_params.value_handle;
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     subscribed = subscribed && slot->update_hid_indicators;
@@ -1186,6 +1423,12 @@ static int split_central_bt_send_command(uint8_t source,
         struct central_cmd_wrapper wrapper = {.source = source, .cmd = cmd};
         return split_bt_invoke_behavior_payload(wrapper);
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
+    case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_RELAY_EVENT:
+        // Relay events don't fit in a single unchunked GATT write, so route them
+        // to the dedicated chunked relay event characteristic writer.
+        return split_central_bt_queue_relay_event(source, &cmd.data.relay_event);
+#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_RELAY_EVENT)
     case ZMK_SPLIT_TRANSPORT_CENTRAL_CMD_TYPE_POLL_EVENTS:
         return -ENOTSUP;
     default:

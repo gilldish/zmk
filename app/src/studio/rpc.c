@@ -131,6 +131,13 @@ static bool rpc_tx_buffer_write(pb_ostream_t *stream, const uint8_t *buf, size_t
         uint32_t claim_len = ring_buf_put_claim(&rpc_tx_buf, &write_buf, count - written);
 
         if (claim_len == 0) {
+            /* The TX ring buffer is full. Kick the transport to drain it and
+             * free space before we sleep, otherwise we would just spin here
+             * waiting for a flush that nothing else is going to trigger. The
+             * message is not finished, so msg_done is false: transports flush a
+             * full buffer on their own back-pressure threshold. */
+            selected_transport->tx_notify(&rpc_tx_buf, 0, false, user_data);
+            k_sleep(K_MSEC(1));
             continue;
         }
 
@@ -184,6 +191,7 @@ static void rpc_tx_put_framing_byte(uint8_t framing_byte, void *user_data) {
 }
 
 static int send_response(const zmk_studio_Response *resp) {
+    int err = 0;
     k_mutex_lock(&rpc_transport_mutex, K_FOREVER);
 
     if (!selected_transport) {
@@ -205,7 +213,10 @@ static int send_response(const zmk_studio_Response *resp) {
     if (!status) {
 #if !IS_ENABLED(CONFIG_NANOPB_NO_ERRMSG)
         LOG_ERR("Failed to encode the message %s", stream.errmsg);
+#else
+        LOG_ERR("Failed to encode the message");
 #endif // !IS_ENABLED(CONFIG_NANOPB_NO_ERRMSG)
+        k_mutex_unlock(&rpc_transport_mutex);
         return -EINVAL;
     }
 
@@ -216,7 +227,7 @@ static int send_response(const zmk_studio_Response *resp) {
 
 exit:
     k_mutex_unlock(&rpc_transport_mutex);
-    return 0;
+    return err;
 }
 
 static void rpc_main(void) {

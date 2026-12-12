@@ -14,6 +14,7 @@
 #include <stdio.h>
 
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/ring_buffer.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -37,6 +38,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/ble_active_profile_changed.h>
+#include <zmk/events/position_state_changed.h>
 
 #if IS_ENABLED(CONFIG_ZMK_BLE_PASSKEY_ENTRY)
 #include <zmk/events/keycode_state_changed.h>
@@ -60,9 +62,32 @@ enum advertising_type {
     BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME | BT_LE_ADV_OPT_FORCE_NAME_IN_AD,  \
                     BT_GAP_ADV_FAST_INT_MIN_2, BT_GAP_ADV_FAST_INT_MAX_2, NULL)
 
+/* Fast burst advertising (20 ms interval: 0x0020 * 0.625 ms) for
+ * keypress-triggered reconnect: a sleeping host scans at a low duty cycle,
+ * so denser advertising packets are far more likely to land inside its
+ * scan windows. */
+#define ZMK_ADV_CONN_NAME_FAST                                                                     \
+    BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_NAME | BT_LE_ADV_OPT_FORCE_NAME_IN_AD,  \
+                    0x0020, 0x0020, NULL)
+
 static struct zmk_ble_profile profiles[ZMK_BLE_PROFILE_COUNT];
 static uint8_t active_profile;
 static bool directed_advertising_enabled = false;
+
+/* Keypress-triggered reconnect (ported from the LiNEA40
+ * 20261026_keypress-reconnect patch, diagnostic recording removed):
+ * after a bonded active host disconnects, do not advertise again until a
+ * physical key press, so a sleeping host is not woken by the keyboard
+ * re-advertising on its own. The key press starts a fast-advertising
+ * burst (20 ms interval) for up to 30 s; if the host does not connect in
+ * that window, advertising stops and the keyboard waits for the next key
+ * press again. Explicit profile selection, pairing to an open profile,
+ * and a successful connection clear the waiting/burst state. An open
+ * (unbonded) active profile always advertises normally so pairing stays
+ * possible. */
+static atomic_t keypress_reconnect_waiting;
+static atomic_t keypress_reconnect_burst;
+static int64_t keypress_reconnect_since;
 
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
@@ -111,6 +136,11 @@ void set_profile_address(uint8_t index, const bt_addr_le_t *addr) {
 
     bt_addr_le_to_str(addr, addr_str, sizeof(addr_str));
 
+    if (index == active_profile) {
+        /* Pairing completed or bond cleared for the active profile:
+         * advertising may proceed normally again. */
+        atomic_clear(&keypress_reconnect_waiting);
+    }
     memcpy(&profiles[index].peer, addr, sizeof(bt_addr_le_t));
     sprintf(setting_name, "ble/profiles/%d", index);
     LOG_DBG("Setting profile addr for %s to %s", setting_name, addr_str);
@@ -169,7 +199,9 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     advertising_status = ZMK_ADV_DIR;
 
 #define CHECKED_OPEN_ADV()                                                                         \
-    err = bt_le_adv_start(ZMK_ADV_CONN_NAME, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);         \
+    err = bt_le_adv_start(atomic_get(&keypress_reconnect_burst) ? ZMK_ADV_CONN_NAME_FAST          \
+                                                                : ZMK_ADV_CONN_NAME,               \
+                          zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);                            \
     if (err) {                                                                                     \
         LOG_ERR("Advertising failed to start (err %d)", err);                                      \
         return err;                                                                                \
@@ -200,6 +232,13 @@ int update_advertising(void) {
         // desired_adv = ZMK_ADV_DIR;
     } else if (directed_advertising_enabled) {
         desired_adv = ZMK_ADV_CONN; // TODO: Change back to ZMK_ADV_DIR when fixed
+    }
+    if (!zmk_ble_active_profile_is_open() && atomic_get(&keypress_reconnect_waiting)) {
+        /* Bonded host disconnected and no key has been pressed since:
+         * stay silent so a sleeping host is not woken. This also
+         * suppresses Studio-unlock directed advertising while waiting;
+         * the unlock key press itself starts the reconnect burst. */
+        desired_adv = ZMK_ADV_NONE;
     }
     LOG_DBG("advertising from %d to %d", advertising_status, desired_adv);
 
@@ -238,6 +277,46 @@ int zmk_nemu_link_ble_host_resume(void) {
 static void update_advertising_callback(struct k_work *work) { update_advertising(); }
 
 K_WORK_DEFINE(update_advertising_work, update_advertising_callback);
+
+static void keypress_reconnect_burst_timeout(struct k_work *work) {
+    if (!atomic_get(&keypress_reconnect_burst)) {
+        return;
+    }
+    atomic_clear(&keypress_reconnect_burst);
+
+    if (zmk_ble_active_profile_is_connected() || zmk_ble_active_profile_is_open()) {
+        return;
+    }
+
+    /* Host did not connect during the burst: stop advertising and wait for
+     * the next key press instead of advertising indefinitely. */
+    keypress_reconnect_since = k_uptime_get();
+    atomic_set(&keypress_reconnect_waiting, 1);
+    LOG_INF("Keypress reconnect: burst timed out, waiting for a key");
+    k_work_submit(&update_advertising_work);
+}
+
+K_WORK_DELAYABLE_DEFINE(keypress_reconnect_burst_timeout_work, keypress_reconnect_burst_timeout);
+
+static int keypress_reconnect_listener(const zmk_event_t *eh) {
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+
+    /* Ignore releases and key events queued before the host disconnected. */
+    if (ev != NULL && ev->state && atomic_get(&keypress_reconnect_waiting) &&
+        ev->timestamp >= keypress_reconnect_since &&
+        atomic_cas(&keypress_reconnect_waiting, 1, 0)) {
+        LOG_INF("Keypress reconnect: restarting host advertising (fast burst)");
+        atomic_set(&keypress_reconnect_burst, 1);
+        k_work_reschedule(&keypress_reconnect_burst_timeout_work, K_SECONDS(30));
+        k_work_submit(&update_advertising_work);
+    }
+
+    /* Preserve keymap processing, including the bootloader behavior. */
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(keypress_reconnect, keypress_reconnect_listener);
+ZMK_SUBSCRIPTION(keypress_reconnect, zmk_position_state_changed);
 
 static void clear_profile_bond(uint8_t profile) {
     if (bt_addr_le_cmp(&profiles[profile].peer, BT_ADDR_LE_ANY)) {
@@ -306,7 +385,13 @@ int zmk_ble_prof_select(uint8_t index) {
     }
 
     LOG_DBG("profile %d", index);
+    /* Explicit profile selection remains a manual reconnect/repair path,
+     * including re-selecting the already active profile. */
+    atomic_clear(&keypress_reconnect_waiting);
+    atomic_clear(&keypress_reconnect_burst);
+    k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
     if (active_profile == index) {
+        k_work_submit(&update_advertising_work);
         return 0;
     }
 
@@ -544,6 +629,9 @@ static void connected(struct bt_conn *conn, uint8_t err) {
     update_advertising();
 
     if (is_conn_active_profile(conn)) {
+        atomic_clear(&keypress_reconnect_waiting);
+        atomic_clear(&keypress_reconnect_burst);
+        k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
         LOG_DBG("Active profile connected");
         k_work_submit(&raise_profile_changed_event_work);
     }
@@ -562,6 +650,17 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
     if (info.role != BT_CONN_ROLE_PERIPHERAL) {
         LOG_DBG("SKIPPING FOR ROLE %d", info.role);
         return;
+    }
+
+    if (is_conn_active_profile(conn)) {
+        /* Set the waiting state before submitting the advertising work,
+         * otherwise the work could run first and restart advertising
+         * before the suppression is in place. */
+        atomic_clear(&keypress_reconnect_burst);
+        k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
+        keypress_reconnect_since = k_uptime_get();
+        atomic_set(&keypress_reconnect_waiting, 1);
+        LOG_INF("Keypress reconnect: waiting for a key after host disconnect");
     }
 
     // We need to do this in a work callback, otherwise the advertising update will still see the

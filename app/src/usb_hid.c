@@ -119,6 +119,8 @@ static int get_report_cb(const struct device *dev, struct usb_setup_packet *setu
             };
 
             *len = sizeof(struct zmk_hid_mouse_resolution_feature_report);
+            /* Diagnostic recording only (scroll-jump investigation). */
+            zmk_pointing_resolution_diag_log_read(endpoint);
             struct zmk_pointing_resolution_multipliers mult =
                 zmk_pointing_resolution_multipliers_get_profile(endpoint);
 

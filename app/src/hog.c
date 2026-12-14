@@ -171,6 +171,13 @@ static ssize_t read_hids_mouse_feature_report(struct bt_conn *conn, const struct
 
     int profile = zmk_ble_profile_index(bt_conn_get_dst(conn));
     if (profile < 0) {
+        /* Diagnostic recording only (scroll-jump investigation). */
+        if (offset == 0) {
+            struct bt_conn_info info;
+            bt_conn_get_info(conn, &info);
+            zmk_pointing_resolution_diag_log_ble(ZMK_POINTING_RESOLUTION_DIAG_READ, -1, 0, -1,
+                                                 (int)info.role);
+        }
         LOG_DBG("   BT_ATT_ERR_UNLIKELY");
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
     }
@@ -179,6 +186,12 @@ static ssize_t read_hids_mouse_feature_report(struct bt_conn *conn, const struct
         .transport = ZMK_TRANSPORT_BLE,
         .ble = {.profile_index = profile},
     };
+
+    /* Diagnostic recording only; offset != 0 is a long-read
+     * continuation of the same logical read. */
+    if (offset == 0) {
+        zmk_pointing_resolution_diag_log_read(endpoint);
+    }
 
     struct zmk_pointing_resolution_multipliers mult =
         zmk_pointing_resolution_multipliers_get_profile(endpoint);

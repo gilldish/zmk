@@ -35,6 +35,9 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #include <zmk/ble.h>
 #include <zmk/keys.h>
+/* Diagnostic ring log declarations (scroll-jump investigation); the
+ * recording functions are only linked with smooth scrolling. */
+#include <zmk/pointing/resolution_multipliers.h>
 #include <zmk/split/bluetooth/uuid.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/ble_active_profile_changed.h>
@@ -603,12 +606,37 @@ static bool is_conn_active_profile(const struct bt_conn *conn) {
     return bt_addr_le_cmp(bt_conn_get_dst(conn), &profiles[active_profile].peer) == 0;
 }
 
+/*
+ * Diagnostic recording only (BLE scroll-jump investigation): log
+ * connect / disconnect / security-changed with the resolved profile
+ * (or -1, e.g. for the split peripheral link) into the resolution
+ * multiplier ring log. No behavior change; remove with the rest of
+ * the diagnostic code.
+ */
+static void resolution_diag_log_conn(enum zmk_pointing_resolution_diag_event event,
+                                     struct bt_conn *conn, int code, int level) {
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    struct bt_conn_info info;
+    bt_conn_get_info(conn, &info);
+    int profile = zmk_ble_profile_index(bt_conn_get_dst(conn));
+    zmk_pointing_resolution_diag_log_ble(event, profile < 0 ? -1 : profile, code, level,
+                                         (int)info.role);
+#else
+    ARG_UNUSED(event);
+    ARG_UNUSED(conn);
+    ARG_UNUSED(code);
+    ARG_UNUSED(level);
+#endif
+}
+
 static void connected(struct bt_conn *conn, uint8_t err) {
     char addr[BT_ADDR_LE_STR_LEN];
     struct bt_conn_info info;
     LOG_DBG("Connected thread: %p", k_current_get());
 
     bt_conn_get_info(conn, &info);
+
+    resolution_diag_log_conn(ZMK_POINTING_RESOLUTION_DIAG_BLE_CONNECTED, conn, err, -1);
 
     if (info.role != BT_CONN_ROLE_PERIPHERAL) {
         LOG_DBG("SKIPPING FOR ROLE %d", info.role);
@@ -645,6 +673,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
     LOG_DBG("Disconnected from %s (reason 0x%02x)", addr, reason);
 
+    resolution_diag_log_conn(ZMK_POINTING_RESOLUTION_DIAG_BLE_DISCONNECTED, conn, reason, -1);
+
     bt_conn_get_info(conn, &info);
 
     if (info.role != BT_CONN_ROLE_PERIPHERAL) {
@@ -675,6 +705,9 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
 static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_security_err err) {
     char addr[BT_ADDR_LE_STR_LEN];
+
+    resolution_diag_log_conn(ZMK_POINTING_RESOLUTION_DIAG_BLE_SECURITY_CHANGED, conn, (int)err,
+                             (int)level);
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 

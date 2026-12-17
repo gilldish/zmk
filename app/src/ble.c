@@ -82,15 +82,28 @@ static bool directed_advertising_enabled = false;
  * after a bonded active host disconnects, do not advertise again until a
  * physical key press, so a sleeping host is not woken by the keyboard
  * re-advertising on its own. The key press starts a fast-advertising
- * burst (20 ms interval) for up to 30 s; if the host does not connect in
+ * burst (20 ms interval) for up to 5 s; if the host does not connect in
  * that window, advertising stops and the keyboard waits for the next key
  * press again. Explicit profile selection, pairing to an open profile,
  * and a successful connection clear the waiting/burst state. An open
  * (unbonded) active profile always advertises normally so pairing stays
- * possible. */
+ * possible.
+ *
+ * The same burst state is reused at boot: powering the keyboard on is
+ * an explicit "I want to use this" signal, so the first 5 s of boot
+ * advertising use the fast interval to be caught quickly by a sleeping
+ * host. Unlike a keypress burst, a boot burst that times out does not
+ * enter the waiting state; advertising simply continues at the normal
+ * interval. keypress_reconnect_boot_burst distinguishes the two. */
+#define KEYPRESS_RECONNECT_BURST_SECONDS 5
 static atomic_t keypress_reconnect_waiting;
 static atomic_t keypress_reconnect_burst;
+static atomic_t keypress_reconnect_boot_burst;
 static int64_t keypress_reconnect_since;
+/* Whether the currently running open advertising uses the fast burst
+ * interval, so update_advertising() can restart advertising when only
+ * the interval needs to change. */
+static bool advertising_fast;
 
 #define DEVICE_NAME CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
@@ -213,6 +226,9 @@ static uint8_t adv_diag_flags(bool profile_open, bool profile_connected) {
     if (atomic_get(&keypress_reconnect_burst)) {
         flags |= ZMK_ADV_DIAG_FLAG_BURST;
     }
+    if (atomic_get(&keypress_reconnect_boot_burst)) {
+        flags |= ZMK_ADV_DIAG_FLAG_BOOT_BURST;
+    }
     return flags;
 }
 
@@ -237,6 +253,7 @@ static void adv_diag_record_event(uint8_t src, int code) {
 #define CHECKED_ADV_STOP()                                                                         \
     err = bt_le_adv_stop();                                                                        \
     advertising_status = ZMK_ADV_NONE;                                                             \
+    advertising_fast = false;                                                                      \
     adv_diag_ctx.action = ZMK_ADV_DIAG_ACT_STOP;                                                   \
     adv_diag_ctx.err = err;                                                                        \
     if (err) {                                                                                     \
@@ -260,6 +277,7 @@ static void adv_diag_record_event(uint8_t src, int code) {
     }                                                                                              \
     err = bt_le_adv_start(BT_LE_ADV_CONN_DIR_LOW_DUTY(addr), zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad),   \
                           NULL, 0);                                                                \
+    advertising_fast = false;                                                                      \
     adv_diag_ctx.action = adv_diag_ctx.action == ZMK_ADV_DIAG_ACT_STOP                             \
                               ? ZMK_ADV_DIAG_ACT_STOP_START                                        \
                               : ZMK_ADV_DIAG_ACT_START_DIR;                                        \
@@ -275,6 +293,7 @@ static void adv_diag_record_event(uint8_t src, int code) {
     err = bt_le_adv_start(atomic_get(&keypress_reconnect_burst) ? ZMK_ADV_CONN_NAME_FAST          \
                                                                 : ZMK_ADV_CONN_NAME,               \
                           zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);                            \
+    advertising_fast = atomic_get(&keypress_reconnect_burst) != 0;                                 \
     adv_diag_ctx.action = adv_diag_ctx.action == ZMK_ADV_DIAG_ACT_STOP                             \
                               ? ZMK_ADV_DIAG_ACT_STOP_START                                        \
                               : ZMK_ADV_DIAG_ACT_START;                                            \
@@ -350,6 +369,14 @@ int update_advertising(void) {
     case ZMK_ADV_CONN + CURR_ADV(ZMK_ADV_NONE):
         CHECKED_OPEN_ADV();
         break;
+    case ZMK_ADV_CONN + CURR_ADV(ZMK_ADV_CONN):
+        /* Advertising is already running; restart it if the burst
+         * state changed so the interval actually takes effect. */
+        if (advertising_fast != (atomic_get(&keypress_reconnect_burst) != 0)) {
+            CHECKED_ADV_STOP();
+            CHECKED_OPEN_ADV();
+        }
+        break;
     }
 
     adv_diag_record_update();
@@ -372,8 +399,18 @@ static void keypress_reconnect_burst_timeout(struct k_work *work) {
         return;
     }
     atomic_clear(&keypress_reconnect_burst);
+    bool boot_burst = atomic_get(&keypress_reconnect_boot_burst) != 0;
+    atomic_clear(&keypress_reconnect_boot_burst);
 
-    if (zmk_ble_active_profile_is_connected() || zmk_ble_active_profile_is_open()) {
+    if (boot_burst || zmk_ble_active_profile_is_connected() ||
+        zmk_ble_active_profile_is_open()) {
+        /* Boot burst: fall back to normal-interval advertising and keep
+         * advertising; powering on was an explicit intent to connect,
+         * so do not enter the waiting state. Connected/open: likewise
+         * just drop back to the normal interval. Either way the
+         * advertising state must be re-evaluated so a running fast
+         * advertisement is restarted at the normal interval. */
+        k_work_submit(&update_advertising_work);
         return;
     }
 
@@ -396,7 +433,9 @@ static int keypress_reconnect_listener(const zmk_event_t *eh) {
         atomic_cas(&keypress_reconnect_waiting, 1, 0)) {
         LOG_INF("Keypress reconnect: restarting host advertising (fast burst)");
         atomic_set(&keypress_reconnect_burst, 1);
-        k_work_reschedule(&keypress_reconnect_burst_timeout_work, K_SECONDS(30));
+        atomic_clear(&keypress_reconnect_boot_burst);
+        k_work_reschedule(&keypress_reconnect_burst_timeout_work,
+                          K_SECONDS(KEYPRESS_RECONNECT_BURST_SECONDS));
         k_work_submit(&update_advertising_work);
     }
 
@@ -478,6 +517,7 @@ int zmk_ble_prof_select(uint8_t index) {
      * including re-selecting the already active profile. */
     atomic_clear(&keypress_reconnect_waiting);
     atomic_clear(&keypress_reconnect_burst);
+    atomic_clear(&keypress_reconnect_boot_burst);
     k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
     if (active_profile == index) {
         adv_diag_record_event(ZMK_ADV_DIAG_PROF_SELECT, index);
@@ -735,6 +775,7 @@ static void connected(struct bt_conn *conn, uint8_t err) {
     adv_diag_record_event(ZMK_ADV_DIAG_CONNECTED, err);
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
     advertising_status = ZMK_ADV_NONE;
+    advertising_fast = false;
 
     if (err) {
         LOG_WRN("Failed to connect to %s (%u)", addr, err);
@@ -744,15 +785,20 @@ static void connected(struct bt_conn *conn, uint8_t err) {
 
     LOG_DBG("Connected %s", addr);
 
-    update_advertising();
-
     if (is_conn_active_profile(conn)) {
+        /* Clear the burst state before re-evaluating advertising, so
+         * advertising that continues after the connection (e.g.
+         * Studio-unlock directed advertising) does not restart at the
+         * fast burst interval with its timeout already cancelled. */
         atomic_clear(&keypress_reconnect_waiting);
         atomic_clear(&keypress_reconnect_burst);
+        atomic_clear(&keypress_reconnect_boot_burst);
         k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
         LOG_DBG("Active profile connected");
         k_work_submit(&raise_profile_changed_event_work);
     }
+
+    update_advertising();
 }
 
 static void disconnected(struct bt_conn *conn, uint8_t reason) {
@@ -778,6 +824,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
          * otherwise the work could run first and restart advertising
          * before the suppression is in place. */
         atomic_clear(&keypress_reconnect_burst);
+        atomic_clear(&keypress_reconnect_boot_burst);
         k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
         keypress_reconnect_since = k_uptime_get();
         atomic_set(&keypress_reconnect_waiting, 1);
@@ -929,6 +976,16 @@ static void zmk_ble_ready(int err) {
         LOG_ERR("Bluetooth init failed (err %d)", err);
         return;
     }
+
+    /* Boot burst: advertise at the fast interval for the first few
+     * seconds so a sleeping host catches the keyboard quickly after
+     * power-on. On timeout advertising continues at the normal
+     * interval (no waiting state); a successful connection clears
+     * the burst in connected(). */
+    atomic_set(&keypress_reconnect_burst, 1);
+    atomic_set(&keypress_reconnect_boot_burst, 1);
+    k_work_reschedule(&keypress_reconnect_burst_timeout_work,
+                      K_SECONDS(KEYPRESS_RECONNECT_BURST_SECONDS));
 
     update_advertising();
 }

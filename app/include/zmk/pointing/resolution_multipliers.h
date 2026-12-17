@@ -101,6 +101,7 @@ enum zmk_adv_diag_src {
 #define ZMK_ADV_DIAG_FLAG_DIRECTED (1 << 2)  /* directed_advertising_enabled */
 #define ZMK_ADV_DIAG_FLAG_WAITING (1 << 3)   /* keypress_reconnect_waiting */
 #define ZMK_ADV_DIAG_FLAG_BURST (1 << 4)     /* keypress_reconnect_burst */
+#define ZMK_ADV_DIAG_FLAG_BOOT_BURST (1 << 5) /* burst is the boot-time burst */
 
 /* Action taken by update_advertising() (ZMK_ADV_DIAG_UPDATE only). */
 enum zmk_adv_diag_action {

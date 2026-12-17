@@ -70,3 +70,57 @@ void zmk_pointing_resolution_diag_log_ble(enum zmk_pointing_resolution_diag_even
  * buf as compact text. Returns the number of bytes written,
  * excluding the terminating NUL. */
 int zmk_pointing_resolution_diag_format(char *buf, size_t len);
+
+/*
+ * Advertising diagnostic ring log (2026-12-18): after a BT1->BT0
+ * profile switch, connectable advertising at the normal interval
+ * keeps running even though the Windows host connection is
+ * established (reproducible; cleared by power cycling; Studio
+ * unlock not pressed). Candidates: update_advertising() judging
+ * the active profile as not connected, bt_le_adv_stop() failing,
+ * or directed_advertising_enabled being on. This records, with
+ * timestamps, every update_advertising() decision plus
+ * connect/disconnect/profile-select/directed-advertising-set
+ * events, in a separate 64-entry ring appended to the same f5
+ * text snapshot (no GATT change). Observation only: no behavior
+ * change. Remove together with the recording code in
+ * resolution_multipliers.c and the call sites in ble.c once the
+ * mechanism is identified.
+ */
+enum zmk_adv_diag_src {
+    ZMK_ADV_DIAG_UPDATE,   /* update_advertising() decision */
+    ZMK_ADV_DIAG_CONNECTED,
+    ZMK_ADV_DIAG_DISCONNECTED,
+    ZMK_ADV_DIAG_PROF_SELECT,
+    ZMK_ADV_DIAG_DIR_SET, /* zmk_ble_set_directed_advertising() */
+};
+
+/* Flag bits recorded with every entry. */
+#define ZMK_ADV_DIAG_FLAG_OPEN (1 << 0)      /* active profile is open */
+#define ZMK_ADV_DIAG_FLAG_CONNECTED (1 << 1) /* active profile judged connected */
+#define ZMK_ADV_DIAG_FLAG_DIRECTED (1 << 2)  /* directed_advertising_enabled */
+#define ZMK_ADV_DIAG_FLAG_WAITING (1 << 3)   /* keypress_reconnect_waiting */
+#define ZMK_ADV_DIAG_FLAG_BURST (1 << 4)     /* keypress_reconnect_burst */
+
+/* Action taken by update_advertising() (ZMK_ADV_DIAG_UPDATE only). */
+enum zmk_adv_diag_action {
+    ZMK_ADV_DIAG_ACT_NONE,     /* no start/stop issued */
+    ZMK_ADV_DIAG_ACT_STOP,     /* bt_le_adv_stop() */
+    ZMK_ADV_DIAG_ACT_START,    /* bt_le_adv_start() open advertising */
+    ZMK_ADV_DIAG_ACT_START_DIR, /* bt_le_adv_start() directed */
+    ZMK_ADV_DIAG_ACT_DIR_SKIP, /* directed start skipped: host conn exists */
+    ZMK_ADV_DIAG_ACT_STOP_START, /* stop then start (either kind) */
+};
+
+/*
+ * Record one advertising diagnostic entry. profile is the active
+ * profile index. desired/cur_before/cur_after are advertising_type
+ * values (0 = none, 1 = directed, 2 = connectable) or -1 when not
+ * applicable. err is the bt_le_adv_start/stop return value for
+ * UPDATE entries (0 when no call was made or it succeeded), and
+ * code carries the connect err / disconnect reason / selected
+ * profile index / directed enable value for the other sources.
+ */
+void zmk_pointing_adv_diag_log(uint8_t src, int profile, uint8_t flags, int desired,
+                               int cur_before, int cur_after, uint8_t action, int err,
+                               int code);

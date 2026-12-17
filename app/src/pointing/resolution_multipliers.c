@@ -170,6 +170,52 @@ void zmk_pointing_resolution_diag_log_ble(enum zmk_pointing_resolution_diag_even
     k_mutex_unlock(&resolution_diag_lock);
 }
 
+/*
+ * Advertising diagnostic ring log (see resolution_multipliers.h).
+ * Separate 64-entry ring so advertising events do not evict the
+ * resolution-multiplier history above. Observation only; remove
+ * together with the header declarations and the ble.c call sites
+ * once the advertising-after-profile-switch mechanism is
+ * identified.
+ */
+#define ADV_DIAG_RING_SIZE 64
+
+struct adv_diag_entry {
+    uint32_t seq;
+    int64_t uptime_ms;
+    uint8_t src;    /* enum zmk_adv_diag_src */
+    int8_t profile; /* active profile index */
+    uint8_t flags;  /* ZMK_ADV_DIAG_FLAG_* bits */
+    int8_t desired; /* advertising_type or -1 */
+    int8_t cur_before;
+    int8_t cur_after;
+    uint8_t action; /* enum zmk_adv_diag_action */
+    int16_t err;    /* bt_le_adv_start/stop return value */
+    int16_t code;   /* connect err / disconnect reason / select index / enable */
+};
+
+static struct adv_diag_entry adv_diag_ring[ADV_DIAG_RING_SIZE];
+static uint32_t adv_diag_total;
+
+void zmk_pointing_adv_diag_log(uint8_t src, int profile, uint8_t flags, int desired,
+                               int cur_before, int cur_after, uint8_t action, int err,
+                               int code) {
+    k_mutex_lock(&resolution_diag_lock, K_FOREVER);
+    struct adv_diag_entry *e = &adv_diag_ring[adv_diag_total % ADV_DIAG_RING_SIZE];
+    e->seq = ++adv_diag_total;
+    e->uptime_ms = k_uptime_get();
+    e->src = src;
+    e->profile = (int8_t)profile;
+    e->flags = flags;
+    e->desired = (int8_t)desired;
+    e->cur_before = (int8_t)cur_before;
+    e->cur_after = (int8_t)cur_after;
+    e->action = action;
+    e->err = (int16_t)err;
+    e->code = (int16_t)code;
+    k_mutex_unlock(&resolution_diag_lock);
+}
+
 static const char *resolution_diag_transport_str(uint8_t transport) {
     switch (transport) {
     case ZMK_TRANSPORT_USB:
@@ -268,6 +314,31 @@ int zmk_pointing_resolution_diag_format(char *buf, size_t len) {
             pos = resolution_diag_append(buf, len, pos, " ? kind=%u;", e->kind);
             break;
         }
+    }
+
+    /* Advertising diagnostic ring, appended to the same snapshot.
+     * Compact form, oldest first:
+     *   advdiag total=<n>; #<seq> t=<ms> <src> p=<profile>
+     *   f=<flags hex> des=<desired> cur=<before>-><after>
+     *   act=<action> err=<err> code=<code>;
+     * src: U=update_advertising C=connected D=disconnected
+     *      S=profile select G=set directed advertising.
+     * flags bits: 01 open, 02 connected, 04 directed, 08 waiting,
+     *      10 burst. des/cur: 0 none, 1 directed, 2 connectable,
+     *      -1 n/a. act: 0 none, 1 stop, 2 start, 3 start directed,
+     *      4 directed skipped (host conn exists), 5 stop+start. */
+    pos = resolution_diag_append(buf, len, pos, " advdiag total=%u;", adv_diag_total);
+    uint32_t adv_count = adv_diag_total < ADV_DIAG_RING_SIZE ? adv_diag_total
+                                                             : ADV_DIAG_RING_SIZE;
+    uint32_t adv_first_seq = adv_diag_total - adv_count + 1;
+    static const char adv_diag_src_chars[] = "UCDSG";
+    for (uint32_t seq = adv_first_seq; seq <= adv_diag_total; seq++) {
+        const struct adv_diag_entry *e = &adv_diag_ring[(seq - 1) % ADV_DIAG_RING_SIZE];
+        char src = e->src < sizeof(adv_diag_src_chars) - 1 ? adv_diag_src_chars[e->src] : '?';
+        pos = resolution_diag_append(
+            buf, len, pos, " #%u t=%lld %c p=%d f=%02x des=%d cur=%d->%d act=%u err=%d code=%d;",
+            e->seq, (long long)e->uptime_ms, src, e->profile, e->flags, e->desired,
+            e->cur_before, e->cur_after, e->action, e->err, e->code);
     }
 
     k_mutex_unlock(&resolution_diag_lock);

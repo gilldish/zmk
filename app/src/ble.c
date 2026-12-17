@@ -177,11 +177,71 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     return info.state == BT_CONN_STATE_CONNECTED;
 }
 
+/*
+ * Advertising diagnostic recording (2026-12-18, observation only;
+ * see resolution_multipliers.h). The context globals below are
+ * filled in by update_advertising() and the CHECKED_* macros so
+ * the early returns inside the macros can still record the
+ * decision, the action taken, and the bt_le_adv_start/stop result.
+ * Remove together with the ring log in resolution_multipliers.c
+ * once the advertising-after-profile-switch mechanism is
+ * identified. Recording is linked only with smooth scrolling,
+ * like the existing resolution diagnostic call sites.
+ */
+static struct {
+    uint8_t flags;
+    int8_t desired;
+    int8_t cur_before;
+    uint8_t action;
+    int err;
+} adv_diag_ctx;
+
+static uint8_t adv_diag_flags(bool profile_open, bool profile_connected) {
+    uint8_t flags = 0;
+    if (profile_open) {
+        flags |= ZMK_ADV_DIAG_FLAG_OPEN;
+    }
+    if (profile_connected) {
+        flags |= ZMK_ADV_DIAG_FLAG_CONNECTED;
+    }
+    if (directed_advertising_enabled) {
+        flags |= ZMK_ADV_DIAG_FLAG_DIRECTED;
+    }
+    if (atomic_get(&keypress_reconnect_waiting)) {
+        flags |= ZMK_ADV_DIAG_FLAG_WAITING;
+    }
+    if (atomic_get(&keypress_reconnect_burst)) {
+        flags |= ZMK_ADV_DIAG_FLAG_BURST;
+    }
+    return flags;
+}
+
+static void adv_diag_record_update(void) {
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    zmk_pointing_adv_diag_log(ZMK_ADV_DIAG_UPDATE, active_profile, adv_diag_ctx.flags,
+                              adv_diag_ctx.desired, adv_diag_ctx.cur_before,
+                              advertising_status, adv_diag_ctx.action, adv_diag_ctx.err, 0);
+#endif
+}
+
+static void adv_diag_record_event(uint8_t src, int code) {
+#if IS_ENABLED(CONFIG_ZMK_POINTING_SMOOTH_SCROLLING)
+    zmk_pointing_adv_diag_log(src, active_profile,
+                              adv_diag_flags(zmk_ble_active_profile_is_open(),
+                                             zmk_ble_active_profile_is_connected()),
+                              -1, advertising_status, advertising_status,
+                              ZMK_ADV_DIAG_ACT_NONE, 0, code);
+#endif
+}
+
 #define CHECKED_ADV_STOP()                                                                         \
     err = bt_le_adv_stop();                                                                        \
     advertising_status = ZMK_ADV_NONE;                                                             \
+    adv_diag_ctx.action = ZMK_ADV_DIAG_ACT_STOP;                                                   \
+    adv_diag_ctx.err = err;                                                                        \
     if (err) {                                                                                     \
         LOG_ERR("Failed to stop advertising (err %d)", err);                                       \
+        adv_diag_record_update();                                                                  \
         return err;                                                                                \
     }
 
@@ -191,12 +251,22 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     if (conn != NULL) { /* TODO: Check status of connection */                                     \
         LOG_DBG("Skipping advertising, profile host is already connected");                        \
         bt_conn_unref(conn);                                                                       \
+        adv_diag_ctx.action = adv_diag_ctx.action == ZMK_ADV_DIAG_ACT_STOP                         \
+                                  ? ZMK_ADV_DIAG_ACT_STOP                                          \
+                                  : ZMK_ADV_DIAG_ACT_DIR_SKIP;                                     \
+        adv_diag_ctx.err = 0;                                                                      \
+        adv_diag_record_update();                                                                  \
         return 0;                                                                                  \
     }                                                                                              \
     err = bt_le_adv_start(BT_LE_ADV_CONN_DIR_LOW_DUTY(addr), zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad),   \
                           NULL, 0);                                                                \
+    adv_diag_ctx.action = adv_diag_ctx.action == ZMK_ADV_DIAG_ACT_STOP                             \
+                              ? ZMK_ADV_DIAG_ACT_STOP_START                                        \
+                              : ZMK_ADV_DIAG_ACT_START_DIR;                                        \
+    adv_diag_ctx.err = err;                                                                        \
     if (err) {                                                                                     \
         LOG_ERR("Advertising failed to start (err %d)", err);                                      \
+        adv_diag_record_update();                                                                  \
         return err;                                                                                \
     }                                                                                              \
     advertising_status = ZMK_ADV_DIR;
@@ -205,8 +275,13 @@ bool zmk_ble_profile_is_connected(uint8_t index) {
     err = bt_le_adv_start(atomic_get(&keypress_reconnect_burst) ? ZMK_ADV_CONN_NAME_FAST          \
                                                                 : ZMK_ADV_CONN_NAME,               \
                           zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);                            \
+    adv_diag_ctx.action = adv_diag_ctx.action == ZMK_ADV_DIAG_ACT_STOP                             \
+                              ? ZMK_ADV_DIAG_ACT_STOP_START                                        \
+                              : ZMK_ADV_DIAG_ACT_START;                                            \
+    adv_diag_ctx.err = err;                                                                        \
     if (err) {                                                                                     \
         LOG_ERR("Advertising failed to start (err %d)", err);                                      \
+        adv_diag_record_update();                                                                  \
         return err;                                                                                \
     }                                                                                              \
     advertising_status = ZMK_ADV_CONN;
@@ -222,9 +297,18 @@ int update_advertising(void) {
     struct bt_conn *conn;
     enum advertising_type desired_adv = ZMK_ADV_NONE;
 
-    if (zmk_ble_active_profile_is_open()) {
+    /* Diagnostic recording only: capture the decision inputs once
+     * and reuse them below; the decision itself is unchanged. */
+    bool profile_open = zmk_ble_active_profile_is_open();
+    bool profile_connected = zmk_ble_active_profile_is_connected();
+    adv_diag_ctx.flags = adv_diag_flags(profile_open, profile_connected);
+    adv_diag_ctx.cur_before = advertising_status;
+    adv_diag_ctx.action = ZMK_ADV_DIAG_ACT_NONE;
+    adv_diag_ctx.err = 0;
+
+    if (profile_open) {
         desired_adv = ZMK_ADV_CONN;
-    } else if (!zmk_ble_active_profile_is_connected()) {
+    } else if (!profile_connected) {
         desired_adv = ZMK_ADV_CONN;
         // Need to fix directed advertising for privacy centrals. See
         // https://github.com/zephyrproject-rtos/zephyr/pull/14984 char
@@ -236,13 +320,14 @@ int update_advertising(void) {
     } else if (directed_advertising_enabled) {
         desired_adv = ZMK_ADV_CONN; // TODO: Change back to ZMK_ADV_DIR when fixed
     }
-    if (!zmk_ble_active_profile_is_open() && atomic_get(&keypress_reconnect_waiting)) {
+    if (!profile_open && atomic_get(&keypress_reconnect_waiting)) {
         /* Bonded host disconnected and no key has been pressed since:
          * stay silent so a sleeping host is not woken. This also
          * suppresses Studio-unlock directed advertising while waiting;
          * the unlock key press itself starts the reconnect burst. */
         desired_adv = ZMK_ADV_NONE;
     }
+    adv_diag_ctx.desired = desired_adv;
     LOG_DBG("advertising from %d to %d", advertising_status, desired_adv);
 
     switch (desired_adv + CURR_ADV(advertising_status)) {
@@ -267,6 +352,7 @@ int update_advertising(void) {
         break;
     }
 
+    adv_diag_record_update();
     return 0;
 };
 
@@ -394,6 +480,7 @@ int zmk_ble_prof_select(uint8_t index) {
     atomic_clear(&keypress_reconnect_burst);
     k_work_cancel_delayable(&keypress_reconnect_burst_timeout_work);
     if (active_profile == index) {
+        adv_diag_record_event(ZMK_ADV_DIAG_PROF_SELECT, index);
         k_work_submit(&update_advertising_work);
         return 0;
     }
@@ -401,6 +488,7 @@ int zmk_ble_prof_select(uint8_t index) {
     active_profile = index;
     ble_save_profile();
 
+    adv_diag_record_event(ZMK_ADV_DIAG_PROF_SELECT, index);
     update_advertising();
 
     raise_profile_changed_event();
@@ -481,6 +569,7 @@ int zmk_ble_set_device_name(char *name) {
 
 int zmk_ble_set_directed_advertising(bool enable) {
     directed_advertising_enabled = enable;
+    adv_diag_record_event(ZMK_ADV_DIAG_DIR_SET, enable);
     return update_advertising();
 }
 
@@ -643,6 +732,7 @@ static void connected(struct bt_conn *conn, uint8_t err) {
         return;
     }
 
+    adv_diag_record_event(ZMK_ADV_DIAG_CONNECTED, err);
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
     advertising_status = ZMK_ADV_NONE;
 
@@ -682,6 +772,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
         return;
     }
 
+    adv_diag_record_event(ZMK_ADV_DIAG_DISCONNECTED, reason);
     if (is_conn_active_profile(conn)) {
         /* Set the waiting state before submitting the advertising work,
          * otherwise the work could run first and restart advertising

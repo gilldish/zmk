@@ -1,0 +1,24 @@
+# Copyright (c) 2026 The ZMK Contributors
+# SPDX-License-Identifier: MIT
+
+description: |
+  Double Tap Hold Behavior
+
+  Invokes the first binding immediately on the first press. If the key
+  is released within tapping-term-ms and pressed again within
+  tapping-term-ms after that release, the second binding is invoked
+  for as long as the second press is held. Unlike tap-dance, the
+  first binding does not wait for the tap count to be decided.
+
+compatible: "zmk,behavior-double-tap-hold"
+
+include: zero_param.yaml
+
+properties:
+  bindings:
+    type: phandle-array
+    required: true
+    description: Exactly two bindings; first for single hold, second for tap-then-hold.
+  tapping-term-ms:
+    type: int
+    default: 250

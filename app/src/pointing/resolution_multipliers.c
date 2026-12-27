@@ -264,12 +264,14 @@ int zmk_pointing_resolution_diag_format(char *buf, size_t len) {
         zmk_pointing_resolution_multipliers_get_profile(usb_endpoint);
     pos = resolution_diag_append(buf, len, pos, " usb=%u/%u", usb_held.wheel,
                                  usb_held.hor_wheel);
+#if IS_ENABLED(CONFIG_BT)
     for (int profile = 0; profile < ZMK_BLE_PROFILE_COUNT; profile++) {
         int8_t wheel;
         int8_t hwheel;
         resolution_diag_held_ble(profile, &wheel, &hwheel);
         pos = resolution_diag_append(buf, len, pos, " ble%d=%d/%d", profile, wheel, hwheel);
     }
+#endif
     pos = resolution_diag_append(buf, len, pos, ";");
 
     uint32_t count = resolution_diag_total < RESOLUTION_DIAG_RING_SIZE
